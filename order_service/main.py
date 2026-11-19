@@ -102,9 +102,9 @@ def publish_event(routing_key, event_data):
             )
         )
         connection.close()
-        print(f"[ORDER] ✅ Опубликовано событие: {routing_key} для orderId={event_data.get('orderId')}")
+        print(f"[ORDER] Опубликовано событие: {routing_key} для orderId={event_data.get('orderId')}")
     except Exception as e:
-        print(f"[ORDER] ❌ Ошибка публикации события {routing_key}: {e}")
+        print(f"[ORDER] Ошибка публикации события {routing_key}: {e}")
 
 def consume_events():
     """Подписка на события от Payment Service"""
@@ -131,10 +131,10 @@ def consume_events():
                 event_type = method.routing_key
                 order_id = event.get("orderId")
                 
-                print(f"[ORDER] 📩 Получено событие: {event_type} для orderId={order_id}")
+                print(f"[ORDER] Получено событие: {event_type} для orderId={order_id}")
                 
                 if order_id not in orders_db:
-                    print(f"[ORDER] ⚠️ Заказ {order_id} не найден в БД")
+                    print(f"[ORDER] Заказ {order_id} не найден в БД")
                     return
                 
                 # Обработка успешной оплаты
@@ -142,9 +142,9 @@ def consume_events():
                     current_status = orders_db[order_id].status
                     if current_status == "PENDING":
                         orders_db[order_id].status = "CONFIRMED"
-                        print(f"[ORDER] ✅ Заказ {order_id} переведен в статус CONFIRMED")
+                        print(f"[ORDER] Заказ {order_id} переведен в статус CONFIRMED")
                     else:
-                        print(f"[ORDER] ⚠️ Заказ {order_id} уже в статусе {current_status}, пропуск обновления")
+                        print(f"[ORDER] Заказ {order_id} уже в статусе {current_status}, пропуск обновления")
                 
                 # Обработка ошибки оплаты (КОМПЕНСАЦИЯ)
                 elif event_type == 'PaymentFailed':
@@ -161,13 +161,13 @@ def consume_events():
                     publish_event('OrderCancelled', cancel_event)
                     
             except Exception as e:
-                print(f"[ORDER] ❌ Ошибка обработки события: {e}")
+                print(f"[ORDER] Ошибка обработки события: {e}")
         
         channel.basic_consume(queue=queue_name, on_message_callback=callback, auto_ack=True)
         channel.start_consuming()
         
     except Exception as e:
-        print(f"[ORDER] ❌ Ошибка подписки на события: {e}")
+        print(f"[ORDER] Ошибка подписки на события: {e}")
         # Переподключение через 5 секунд
         threading.Timer(5.0, consume_events).start()
 
@@ -271,16 +271,16 @@ def register_to_consul():
     }
     try:
         requests.put(f"{CONSUL_URL}/v1/agent/service/register", json=payload)
-        print(f"[ORDER] ✅ Сервис {INSTANCE_ID} зарегистрирован в Consul")
+        print(f"[ORDER] Сервис {INSTANCE_ID} зарегистрирован в Consul")
     except Exception as e:
-        print(f"[ORDER] ❌ Ошибка регистрации в Consul: {e}")
+        print(f"[ORDER] Ошибка регистрации в Consul: {e}")
 
 def deregister_from_consul():
     try:
         requests.put(f"{CONSUL_URL}/v1/agent/service/deregister/{INSTANCE_ID}")
-        print(f"[ORDER] ✅ Сервис {INSTANCE_ID} удален из Consul")
+        print(f"[ORDER] Сервис {INSTANCE_ID} удален из Consul")
     except Exception as e:
-        print(f"[ORDER] ❌ Ошибка дерегистрации из Consul: {e}")
+        print(f"[ORDER] Ошибка дерегистрации из Consul: {e}")
 
 atexit.register(deregister_from_consul)
 register_to_consul()
