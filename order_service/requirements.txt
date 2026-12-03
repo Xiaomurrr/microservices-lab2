@@ -3,3 +3,7 @@ uvicorn
 requests
 pydantic
 pika
+grpcio
+grpcio-tools
+pybreaker
+protobuf

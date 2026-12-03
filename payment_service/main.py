@@ -90,6 +90,25 @@ def consume_events():
 # Запускаем consumer
 threading.Thread(target=consume_events, daemon=True).start()
 
+# === ЗАПУСК gRPC-СЕРВЕРА (ЛР 5) ===
+from concurrent import futures
+import grpc
+import payment_pb2_grpc
+from grpc_server import PaymentServiceServicer
+
+def start_grpc_server():
+    try:
+        server = grpc.server(futures.ThreadPoolExecutor(max_workers=10))
+        payment_pb2_grpc.add_PaymentServiceServicer_to_server(PaymentServiceServicer(), server)
+        server.add_insecure_port('[::]:50051')
+        server.start()
+        print("[PAYMENT gRPC] Сервер запущен на порту 50051" , flush=True)
+        server.wait_for_termination()
+    except Exception as e:
+        print(f"[PAYMENT gRPC] ОШИБКА запуска сервера: {e}" , flush=True)
+
+threading.Thread(target=start_grpc_server, daemon=True).start()
+
 @app.get("/health")
 def health_check():
     return {"status": "healthy", "service": "payment-service"}

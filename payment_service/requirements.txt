@@ -1,3 +1,6 @@
 fastapi
 uvicorn
 pika
+grpcio==1.62.0
+grpcio-tools==1.62.0
+pybreaker==1.0.2

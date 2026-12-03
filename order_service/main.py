@@ -9,6 +9,8 @@ import json
 import threading
 import uuid
 import pika
+import grpc
+import pybreaker
 
 app = FastAPI(
     title="Order Service API",
@@ -253,6 +255,80 @@ def get_order_by_id(order_id: int):
 )
 def health_check():
     return {"status": "healthy", "instance": INSTANCE_ID}
+
+import grpc
+import pybreaker
+import payment_pb2
+import payment_pb2_grpc
+
+class CBLogger(pybreaker.CircuitBreakerListener):
+    def state_change(self, breaker, old_state, new_state):
+        print(f"[ORDER CB] СОСТОЯНИЕ ИЗМЕНЕНО: {old_state} -> {new_state}")
+
+breaker = pybreaker.CircuitBreaker(
+    fail_max=2, 
+    reset_timeout=10, 
+    listeners=[CBLogger()] # Подключаем логгер
+)
+
+# Функция вызова gRPC, обернутая в декоратор @breaker
+@breaker
+def call_payment_grpc(order_id: str, amount: float, simulate_failure: bool):
+    print(f"[ORDER CB] Попытка вызова gRPC. Текущее состояние: {breaker.current_state}")
+    try:
+        with grpc.insecure_channel('payment-service:50051') as channel:
+            stub = payment_pb2_grpc.PaymentServiceStub(channel)
+            request = payment_pb2.PaymentRequest(
+                order_id=order_id,
+                amount=amount,
+                simulate_failure=simulate_failure
+            )
+            response = stub.CheckPaymentStatus(request, timeout=3.0)
+            
+            print(f"[ORDER CB] Успешный ответ от gRPC.")
+            return {
+                "transaction_id": response.transaction_id,
+                "status": response.status,
+                "message": response.message
+            }
+    except grpc.RpcError as e:
+        print(f"[ORDER CB] gRPC Ошибка: {e.code()}. Состояние: {breaker.current_state}")
+        raise
+
+#Обертка с Fallback-логикой
+def get_payment_with_fallback(order_id: str, amount: float, simulate_failure: bool):
+    try:
+        return call_payment_grpc(order_id, amount, simulate_failure)
+    except pybreaker.CircuitBreakerError:
+        print(f"[ORDER CB] FALLBACK (цепь OPEN): заказ {order_id}", flush=True)
+        return {
+            "transaction_id": "fallback-tx",
+            "status": "PROCESSING",
+            "message": "Платежная система временно недоступна, попробуйте позже",
+            "reason": "circuit_open"
+        }
+    except grpc.RpcError as e:
+        print(f"[ORDER CB] FALLBACK (ошибка RPC {e.code()}): заказ {order_id}", flush=True)
+        return {
+            "transaction_id": "fallback-tx",
+            "status": "PROCESSING",
+            "message": "Платежная система временно недоступна, попробуйте позже",
+            "reason": "rpc_error"
+        }
+
+@app.get(
+    "/check-payment/{order_id}",
+    summary="Тест Circuit Breaker (ЛР 5)",
+    tags=["Testing LR5"]
+)
+def test_circuit_breaker(order_id: str, simulate_failure: bool = False, amount: float = 100.0):
+    result = get_payment_with_fallback(order_id, amount, simulate_failure)
+    is_success = result.get("status") == "SUCCESS"
+    return {
+        "circuit_state": breaker.current_state,
+        "success": is_success,
+        "result": result
+    }
 
 # === РЕГИСТРАЦИЯ В CONSUL ===
 CONSUL_URL = "http://consul:8500"

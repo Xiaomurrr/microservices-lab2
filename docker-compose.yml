@@ -54,9 +54,11 @@ services:
   payment-service:
     build: ./payment_service
     ports:
-      - "8002:8000" 
+      - "8002:8000"
+      - "50051:50051" 
     environment:
       - RABBITMQ_HOST=rabbitmq
+      - PYTHONUNBUFFERED=1
     depends_on:
       - rabbitmq
   notification-service:
