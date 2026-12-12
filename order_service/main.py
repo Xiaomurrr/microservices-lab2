@@ -271,13 +271,17 @@ def cancel_order(order_id: str, reason: str = "Cancelled by user"):
     # Проверяем бизнес-правила
     if state["status"] == "CANCELLED":
         raise HTTPException(status_code=400, detail="Заказ уже отменен")
-    if state["status"] == "PAID":
-        raise HTTPException(status_code=400, detail="Нельзя отменить оплаченный заказ")
+    
+    # Разрешаем отмену даже оплаченных заказов (возврат средств)
+    # if state["status"] == "PAID":
+    #     raise HTTPException(status_code=400, detail="Нельзя отменить оплаченный заказ")
     
     # Создаем событие
     payload = {
         "cancelledAt": datetime.utcnow().isoformat(),
-        "reason": reason
+        "reason": reason,
+        "previousStatus": state["status"],  # Запоминаем предыдущий статус
+        "refundAmount": state["totalAmount"] if state["status"] == "PAID" else 0.0  # Сумма возврата
     }
     
     # Сохраняем в Event Store
@@ -289,7 +293,7 @@ def cancel_order(order_id: str, reason: str = "Cancelled by user"):
     # Обновляем read-модель
     update_read_model(order_id)
     
-    print(f"[WRITE SIDE] Заказ {order_id} отменен")
+    print(f"[WRITE SIDE] Заказ {order_id} отменен (предыдущий статус: {state['status']})")
     
     return {"message": "Order cancelled", "orderId": order_id, "status": "CANCELLED"}
 
@@ -391,7 +395,7 @@ def consume_rabbitmq_events():
         queue_name = result.method.queue
         channel.queue_bind(exchange="saga_events", queue=queue_name, routing_key='PaymentCompleted')
         channel.queue_bind(exchange="saga_events", queue=queue_name, routing_key='PaymentFailed')
-        print("[RABBITMQ] 🔄 Подписка на события: PaymentCompleted, PaymentFailed")
+        print("[RABBITMQ] Подписка на события: PaymentCompleted, PaymentFailed")
         
         def callback(ch, method, properties, body):
             try:
