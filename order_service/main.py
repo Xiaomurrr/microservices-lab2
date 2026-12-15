@@ -1,4 +1,4 @@
-from fastapi import FastAPI, Query, HTTPException
+from fastapi import FastAPI, Query, HTTPException, Request, Depends
 from pydantic import BaseModel
 from typing import List, Optional, Dict, Any
 from datetime import datetime
@@ -26,6 +26,14 @@ INSTANCE_ID = os.environ.get("INSTANCE_NAME", "order-1")
 RABBITMQ_HOST = os.getenv("RABBITMQ_HOST", "rabbitmq")
 KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
 KAFKA_TOPIC = "orders-events"
+
+#RBAC (ЛР7)
+def get_user(request: Request):
+    user_id = request.headers.get("X-User-Id")
+    role = request.headers.get("X-User-Role")
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Unauthorized: нет данных пользователя от Gateway")
+    return {"user_id": user_id, "role": role}
 
 # МОДЕЛИ ДАННЫХ
 
@@ -120,20 +128,23 @@ def get_kafka_producer() -> Producer:
     })
 
 def publish_event_to_kafka(event: Dict[str, Any]):
-    """Публикует событие в Kafka"""
+    """Публикует событие в Kafka. Безопасно пропускает, если Kafka недоступна."""
+    if Producer is None:
+        return
     try:
         producer = get_kafka_producer()
+        if producer is None:
+            return
         producer.produce(
             topic=KAFKA_TOPIC,
             key=event["orderId"],
             value=json.dumps(event, ensure_ascii=False),
-            callback=lambda err, msg: print(f"[KAFKA] Событие доставлено: {msg.topic()}") if not err else print(f"[KAFKA] Ошибка: {err}")
+            callback=lambda err, msg: None
         )
-        producer.flush()
-        print(f"[KAFKA] Опубликовано событие: {event['eventType']} для orderId={event['orderId']}")
+        producer.flush(timeout=1)  # ← ГЛАВНАЯ ПРАВКА: 1 сек вместо бесконечности
+        print(f"[KAFKA] Опубликовано: {event['eventType']}")
     except Exception as e:
-        print(f"[KAFKA] Ошибка публикации: {e}")
-
+        print(f"[KAFKA] Пропуск (Kafka недоступна): {type(e).__name__}")
 # KAFKA CONSUMER (Обновление Read Model)
 
 def consume_kafka_events():
@@ -168,7 +179,11 @@ def consume_kafka_events():
             print(f"[KAFKA CONSUMER] Ошибка обработки: {e}")
 
 # Запускаем Kafka consumer в отдельном потоке
-threading.Thread(target=consume_kafka_events, daemon=True).start()
+KAFKA_ENABLED = os.getenv("KAFKA_ENABLED", "false").lower() == "true"
+if KAFKA_ENABLED and Consumer is not None:
+    threading.Thread(target=consume_kafka_events, daemon=True).start()
+else:
+    print("[KAFKA] Отключена локально (KAFKA_ENABLED=false) — consumer пропущен")
 
 # WRITE SIDE (Команды)
 
@@ -182,14 +197,14 @@ threading.Thread(target=consume_kafka_events, daemon=True).start()
         400: {"description": "Некорректные данные заказа"}
     }
 )
-def create_order(order: OrderCreate):
+def create_order(order: OrderCreate, user: dict = Depends(get_user)):
     order_id = str(uuid.uuid4())
-    
-    # Проверяем бизнес-правила (для создания всегда OK)
-    
-    # Создаем событие
+
+    # userId берём из JWT (через заголовок Gateway),
+    real_user_id = user["user_id"]
+
     payload = {
-        "userId": order.userId,
+        "userId": real_user_id,  # ← был order.userId, теперь из токена
         "items": [{"productId": item.productId, "quantity": item.quantity} for item in order.items],
         "totalAmount": order.totalAmount,
         "createdAt": datetime.utcnow().isoformat()
@@ -220,7 +235,7 @@ def create_order(order: OrderCreate):
         400: {"description": "Нельзя оплатить заказ"}
     }
 )
-def pay_order(order_id: str):
+def pay_order(order_id: str, user: dict = Depends(get_user)):
     # Восстанавливаем состояние
     state = rehydrate(order_id)
     if not state:
@@ -262,7 +277,7 @@ def pay_order(order_id: str):
         400: {"description": "Нельзя отменить заказ"}
     }
 )
-def cancel_order(order_id: str, reason: str = "Cancelled by user"):
+def cancel_order(order_id: str, reason: str = "Cancelled by user", user: dict = Depends(get_user)):
     # Восстанавливаем состояние
     state = rehydrate(order_id)
     if not state:
@@ -308,7 +323,7 @@ def cancel_order(order_id: str, reason: str = "Cancelled by user"):
         200: {"description": "Список заказов"}
     }
 )
-def get_all_orders():
+def get_all_orders(user: dict = Depends(get_user)):
     """Читает данные ТОЛЬКО из read-модели"""
     return list(read_model.values())
 
@@ -322,7 +337,7 @@ def get_all_orders():
         404: {"description": "Заказ не найден"}
     }
 )
-def get_order_by_id(order_id: str):
+def get_order_by_id(order_id: str, user: dict = Depends(get_user)):
     """Читает данные ТОЛЬКО из read-модели"""
     if order_id not in read_model:
         raise HTTPException(status_code=404, detail="Заказ не найден")
@@ -338,7 +353,7 @@ def get_order_by_id(order_id: str):
         404: {"description": "Заказ не найден"}
     }
 )
-def get_order_events(order_id: str):
+def get_order_events(order_id: str, user: dict = Depends(get_user)):
     """Прямой доступ к Event Store (для демонстрации)"""
     if order_id not in event_store:
         raise HTTPException(status_code=404, detail="Заказ не найден")
@@ -454,8 +469,11 @@ def consume_rabbitmq_events():
         threading.Timer(5.0, consume_rabbitmq_events).start()
 
 # Запускаем RabbitMQ consumer в отдельном потоке
-threading.Thread(target=consume_rabbitmq_events, daemon=True).start()
-
+RABBITMQ_ENABLED = os.getenv("RABBITMQ_ENABLED", "false").lower() == "true"
+if RABBITMQ_ENABLED and pika is not None:
+    threading.Thread(target=consume_rabbitmq_events, daemon=True).start()
+else:
+    print("[RABBITMQ] Отключена локально (RABBITMQ_ENABLED=false) — consumer пропущен")
 # CIRCUIT BREAKER (gRPC ЛР5)
 
 import payment_pb2
