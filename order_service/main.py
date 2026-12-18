@@ -1,4 +1,4 @@
-from fastapi import FastAPI, Query, HTTPException, Request, Depends
+from fastapi import FastAPI, Query, HTTPException, Request, Depends, Response
 from pydantic import BaseModel
 from typing import List, Optional, Dict, Any
 from datetime import datetime
@@ -11,11 +11,94 @@ import uuid
 import pika
 import grpc
 import pybreaker
+import time
+import logging
 from confluent_kafka import Producer, Consumer, KafkaError
 
+# ==================== OBSERVABILITY IMPORTS ====================
+from opentelemetry import trace, context
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.propagate import set_global_textmap, extract, inject
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+from prometheus_client import Counter, Histogram, generate_latest, CONTENT_TYPE_LATEST
+import structlog
+
+# ==================== LOGGING (JSON) ====================
+structlog.configure(
+    processors=[
+        structlog.stdlib.add_log_level,
+        structlog.stdlib.add_logger_name,
+        structlog.processors.TimeStamper(fmt="iso"),
+        structlog.processors.JSONRenderer(),
+    ],
+    wrapper_class=structlog.stdlib.BoundLogger,
+    context_class=dict,
+    logger_factory=structlog.stdlib.LoggerFactory(),
+)
+logger = structlog.get_logger("order_service")
+
+# ==================== OPENTELEMETRY INIT ====================
+JAEGER_ENDPOINT = os.getenv("JAEGER_ENDPOINT", "http://jaeger:4318/v1/traces")
+
+provider = TracerProvider()
+exporter = OTLPSpanExporter(endpoint=JAEGER_ENDPOINT)
+provider.add_span_processor(BatchSpanProcessor(exporter))
+trace.set_tracer_provider(provider)
+
+# ВАЖНО: W3C Trace Context для propagation между сервисами
+set_global_textmap(TraceContextTextMapPropagator())
+
+tracer = trace.get_tracer("order_service")
+
+# ==================== PROMETHEUS METRICS ====================
+HTTP_REQUESTS_TOTAL = Counter(
+    "http_requests_total",
+    "Total HTTP requests",
+    ["method", "endpoint", "status"]
+)
+
+HTTP_REQUEST_DURATION = Histogram(
+    "http_request_duration_seconds",
+    "HTTP request duration in seconds",
+    ["method", "endpoint"]
+)
+
+ERRORS_TOTAL = Counter(
+    "errors_total",
+    "Total errors",
+    ["service", "error_type"]
+)
+
+# БИЗНЕС-МЕТРИКИ
+ORDERS_CREATED_TOTAL = Counter(
+    "orders_created_total",
+    "Total orders created",
+    ["status"]
+)
+
+ORDERS_PAID_TOTAL = Counter(
+    "orders_paid_total",
+    "Total orders paid"
+)
+
+ORDERS_CANCELLED_TOTAL = Counter(
+    "orders_cancelled_total",
+    "Total orders cancelled",
+    ["reason"]
+)
+
+PAYMENT_GRPC_CALLS_TOTAL = Counter(
+    "payment_grpc_calls_total",
+    "Total gRPC calls to payment service",
+    ["status"]
+)
+
+# ==================== FASTAPI APP ====================
 app = FastAPI(
     title="Order Service API (CQRS + Event Sourcing)",
-    description="Микросервис заказов с паттернами CQRS и Event Sourcing",
+    description="Микросервис заказов с паттернами CQRS и Event Sourcing + Observability",
     version="2.0.0",
     root_path="/orders",
     docs_url="/docs",
@@ -27,7 +110,62 @@ RABBITMQ_HOST = os.getenv("RABBITMQ_HOST", "rabbitmq")
 KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
 KAFKA_TOPIC = "orders-events"
 
-#RBAC (ЛР7)
+# ==================== METRICS MIDDLEWARE ====================
+@app.middleware("http")
+async def metrics_middleware(request: Request, call_next):
+    start_time = time.time()
+    
+    # Извлекаем trace context из входящих заголовков
+    carrier = dict(request.headers)
+    ctx = extract(carrier)
+    token = context.attach(ctx)
+    
+    try:
+        response = await call_next(request)
+        duration = time.time() - start_time
+        status = str(response.status_code)
+        
+        HTTP_REQUESTS_TOTAL.labels(
+            method=request.method,
+            endpoint=request.url.path,
+            status=status
+        ).inc()
+        
+        HTTP_REQUEST_DURATION.labels(
+            method=request.method,
+            endpoint=request.url.path
+        ).observe(duration)
+        
+        # Логируем запрос
+        current_span = trace.get_current_span()
+        trace_id = format(current_span.get_span_context().trace_id, '032x') if current_span.is_recording() else "none"
+        
+        logger.info(
+            "request_processed",
+            method=request.method,
+            endpoint=request.url.path,
+            status=status,
+            duration=round(duration, 3),
+            trace_id=trace_id,
+            service_name="order_service"
+        )
+        
+        return response
+    except Exception as e:
+        ERRORS_TOTAL.labels(service="order_service", error_type=type(e).__name__).inc()
+        raise
+    finally:
+        context.detach(token)
+
+# ==================== METRICS ENDPOINT ====================
+@app.get("/metrics")
+async def metrics():
+    return Response(
+        content=generate_latest(),
+        media_type=CONTENT_TYPE_LATEST
+    )
+
+# ==================== RBAC (ЛР7) ====================
 def get_user(request: Request):
     user_id = request.headers.get("X-User-Id")
     role = request.headers.get("X-User-Role")
@@ -35,8 +173,7 @@ def get_user(request: Request):
         raise HTTPException(status_code=401, detail="Unauthorized: нет данных пользователя от Gateway")
     return {"user_id": user_id, "role": role}
 
-# МОДЕЛИ ДАННЫХ
-
+# ==================== МОДЕЛИ ДАННЫХ ====================
 class OrderItem(BaseModel):
     productId: int
     quantity: int
@@ -46,9 +183,8 @@ class OrderCreate(BaseModel):
     items: List[OrderItem]
     totalAmount: float
 
-# EVENT STORE (Хранилище событий)
-
-event_store: Dict[str, List[Dict[str, Any]]] = {}  # orderId -> список событий
+# ==================== EVENT STORE ====================
+event_store: Dict[str, List[Dict[str, Any]]] = {}
 
 def save_event(order_id: str, event_type: str, payload: Dict[str, Any]):
     """Сохраняет событие в Event Store"""
@@ -65,12 +201,17 @@ def save_event(order_id: str, event_type: str, payload: Dict[str, Any]):
         "version": version
     }
     event_store[order_id].append(event)
-    print(f"[EVENT STORE] Сохранено событие: {event_type} для orderId={order_id}, version={version}")
+    
+    logger.info(
+        "event_saved",
+        event_type=event_type,
+        order_id=order_id,
+        version=version,
+        service_name="order_service"
+    )
     return event
 
-
-#  REHYDRATION (Восстановление состояния)
-
+# ==================== REHYDRATION ====================
 def rehydrate(order_id: str) -> Dict[str, Any]:
     """Восстанавливает текущее состояние заказа из событий"""
     if order_id not in event_store:
@@ -107,19 +248,22 @@ def rehydrate(order_id: str) -> Dict[str, Any]:
     
     return state
 
-# READ MODEL (Отдельное хранилище для чтения)
-
-read_model: Dict[str, Dict[str, Any]] = {}  # orderId -> текущее состояние
+# ==================== READ MODEL ====================
+read_model: Dict[str, Dict[str, Any]] = {}
 
 def update_read_model(order_id: str):
     """Обновляет read-модель после появления нового события"""
     state = rehydrate(order_id)
     if state:
         read_model[order_id] = state
-        print(f"[READ MODEL] Обновлено: orderId={order_id}, status={state['status']}")
+        logger.info(
+            "read_model_updated",
+            order_id=order_id,
+            status=state['status'],
+            service_name="order_service"
+        )
 
-#  KAFKA PRODUCER (Публикация событий)
-
+# ==================== KAFKA PRODUCER ====================
 def get_kafka_producer() -> Producer:
     """Создает Kafka Producer"""
     return Producer({
@@ -128,7 +272,7 @@ def get_kafka_producer() -> Producer:
     })
 
 def publish_event_to_kafka(event: Dict[str, Any]):
-    """Публикует событие в Kafka. Безопасно пропускает, если Kafka недоступна."""
+    """Публикует событие в Kafka"""
     if Producer is None:
         return
     try:
@@ -141,12 +285,21 @@ def publish_event_to_kafka(event: Dict[str, Any]):
             value=json.dumps(event, ensure_ascii=False),
             callback=lambda err, msg: None
         )
-        producer.flush(timeout=1)  # ← ГЛАВНАЯ ПРАВКА: 1 сек вместо бесконечности
-        print(f"[KAFKA] Опубликовано: {event['eventType']}")
+        producer.flush(timeout=1)
+        logger.info(
+            "kafka_event_published",
+            event_type=event['eventType'],
+            order_id=event['orderId'],
+            service_name="order_service"
+        )
     except Exception as e:
-        print(f"[KAFKA] Пропуск (Kafka недоступна): {type(e).__name__}")
-# KAFKA CONSUMER (Обновление Read Model)
+        logger.error(
+            "kafka_publish_error",
+            error=str(e),
+            service_name="order_service"
+        )
 
+# ==================== KAFKA CONSUMER ====================
 def consume_kafka_events():
     """Подписка на Kafka для обновления read-модели"""
     consumer = Consumer({
@@ -157,7 +310,7 @@ def consume_kafka_events():
     })
     
     consumer.subscribe([KAFKA_TOPIC])
-    print(f"[KAFKA CONSUMER] Подписка на топик: {KAFKA_TOPIC}")
+    logger.info("kafka_consumer_subscribed", topic=KAFKA_TOPIC, service_name="order_service")
     
     while True:
         msg = consumer.poll(1.0)
@@ -167,7 +320,7 @@ def consume_kafka_events():
             if msg.error().code() == KafkaError._PARTITION_EOF:
                 continue
             else:
-                print(f"[KAFKA CONSUMER] Ошибка: {msg.error()}")
+                logger.error("kafka_consumer_error", error=str(msg.error()), service_name="order_service")
                 continue
         
         try:
@@ -176,16 +329,16 @@ def consume_kafka_events():
             if order_id:
                 update_read_model(order_id)
         except Exception as e:
-            print(f"[KAFKA CONSUMER] Ошибка обработки: {e}")
+            logger.error("kafka_consumer_processing_error", error=str(e), service_name="order_service")
 
 # Запускаем Kafka consumer в отдельном потоке
 KAFKA_ENABLED = os.getenv("KAFKA_ENABLED", "false").lower() == "true"
 if KAFKA_ENABLED and Consumer is not None:
     threading.Thread(target=consume_kafka_events, daemon=True).start()
 else:
-    print("[KAFKA] Отключена локально (KAFKA_ENABLED=false) — consumer пропущен")
+    logger.info("kafka_disabled", service_name="order_service")
 
-# WRITE SIDE (Команды)
+# ==================== WRITE SIDE (Команды) ====================
 
 @app.post(
     "/orders",
@@ -198,31 +351,50 @@ else:
     }
 )
 def create_order(order: OrderCreate, user: dict = Depends(get_user)):
-    order_id = str(uuid.uuid4())
-
-    # userId берём из JWT (через заголовок Gateway),
-    real_user_id = user["user_id"]
-
-    payload = {
-        "userId": real_user_id,  # ← был order.userId, теперь из токена
-        "items": [{"productId": item.productId, "quantity": item.quantity} for item in order.items],
-        "totalAmount": order.totalAmount,
-        "createdAt": datetime.utcnow().isoformat()
-    }
-    
-    # Сохраняем в Event Store
-    event = save_event(order_id, "OrderCreated", payload)
-    
-    # Публикуем в Kafka
-    publish_event_to_kafka(event)
-    
-    # Асинхронно обновится read-модель через Kafka consumer
-    # Для демо можно обновить сразу:
-    update_read_model(order_id)
-    
-    print(f"[WRITE SIDE] Создан заказ {order_id} со статусом CREATED")
-    
-    return {"message": "Order created", "orderId": order_id, "status": "CREATED"}
+    with tracer.start_as_current_span("create_order") as span:
+        order_id = str(uuid.uuid4())
+        real_user_id = user["user_id"]
+        
+        span.set_attribute("order.id", order_id)
+        span.set_attribute("order.user_id", real_user_id)
+        span.set_attribute("order.total_amount", order.totalAmount)
+        span.set_attribute("order.items_count", len(order.items))
+        
+        logger.info(
+            "order_creation_started",
+            order_id=order_id,
+            user_id=real_user_id,
+            total_amount=order.totalAmount,
+            service_name="order_service"
+        )
+        
+        payload = {
+            "userId": real_user_id,
+            "items": [{"productId": item.productId, "quantity": item.quantity} for item in order.items],
+            "totalAmount": order.totalAmount,
+            "createdAt": datetime.utcnow().isoformat()
+        }
+        
+        # Сохраняем в Event Store
+        event = save_event(order_id, "OrderCreated", payload)
+        
+        # Публикуем в Kafka
+        publish_event_to_kafka(event)
+        
+        # Обновляем read-модель
+        update_read_model(order_id)
+        
+        # БИЗНЕС-МЕТРИКА
+        ORDERS_CREATED_TOTAL.labels(status="created").inc()
+        
+        logger.info(
+            "order_created",
+            order_id=order_id,
+            status="CREATED",
+            service_name="order_service"
+        )
+        
+        return {"message": "Order created", "orderId": order_id, "status": "CREATED"}
 
 @app.post(
     "/orders/{order_id}/pay",
@@ -236,35 +408,49 @@ def create_order(order: OrderCreate, user: dict = Depends(get_user)):
     }
 )
 def pay_order(order_id: str, user: dict = Depends(get_user)):
-    # Восстанавливаем состояние
-    state = rehydrate(order_id)
-    if not state:
-        raise HTTPException(status_code=404, detail="Заказ не найден")
-    
-    # Проверяем бизнес-правила
-    if state["status"] == "PAID":
-        raise HTTPException(status_code=400, detail="Заказ уже оплачен")
-    if state["status"] == "CANCELLED":
-        raise HTTPException(status_code=400, detail="Нельзя оплатить отмененный заказ")
-    
-    # Создаем событие
-    payload = {
-        "paidAt": datetime.utcnow().isoformat(),
-        "totalAmount": state["totalAmount"]
-    }
-    
-    # Сохраняем в Event Store
-    event = save_event(order_id, "OrderPaid", payload)
-    
-    # Публикуем в Kafka
-    publish_event_to_kafka(event)
-    
-    # Обновляем read-модель
-    update_read_model(order_id)
-    
-    print(f"[WRITE SIDE] Заказ {order_id} оплачен")
-    
-    return {"message": "Order paid", "orderId": order_id, "status": "PAID"}
+    with tracer.start_as_current_span("pay_order") as span:
+        span.set_attribute("order.id", order_id)
+        
+        # Восстанавливаем состояние
+        state = rehydrate(order_id)
+        if not state:
+            logger.warning("order_not_found", order_id=order_id, service_name="order_service")
+            raise HTTPException(status_code=404, detail="Заказ не найден")
+        
+        # Проверяем бизнес-правила
+        if state["status"] == "PAID":
+            logger.warning("order_already_paid", order_id=order_id, service_name="order_service")
+            raise HTTPException(status_code=400, detail="Заказ уже оплачен")
+        if state["status"] == "CANCELLED":
+            logger.warning("order_cancelled_cannot_pay", order_id=order_id, service_name="order_service")
+            raise HTTPException(status_code=400, detail="Нельзя оплатить отмененный заказ")
+        
+        # Создаем событие
+        payload = {
+            "paidAt": datetime.utcnow().isoformat(),
+            "totalAmount": state["totalAmount"]
+        }
+        
+        # Сохраняем в Event Store
+        event = save_event(order_id, "OrderPaid", payload)
+        
+        # Публикуем в Kafka
+        publish_event_to_kafka(event)
+        
+        # Обновляем read-модель
+        update_read_model(order_id)
+        
+        # БИЗНЕС-МЕТРИКА
+        ORDERS_PAID_TOTAL.inc()
+        
+        logger.info(
+            "order_paid",
+            order_id=order_id,
+            amount=state["totalAmount"],
+            service_name="order_service"
+        )
+        
+        return {"message": "Order paid", "orderId": order_id, "status": "PAID"}
 
 @app.post(
     "/orders/{order_id}/cancel",
@@ -278,41 +464,52 @@ def pay_order(order_id: str, user: dict = Depends(get_user)):
     }
 )
 def cancel_order(order_id: str, reason: str = "Cancelled by user", user: dict = Depends(get_user)):
-    # Восстанавливаем состояние
-    state = rehydrate(order_id)
-    if not state:
-        raise HTTPException(status_code=404, detail="Заказ не найден")
-    
-    # Проверяем бизнес-правила
-    if state["status"] == "CANCELLED":
-        raise HTTPException(status_code=400, detail="Заказ уже отменен")
-    
-    # Разрешаем отмену даже оплаченных заказов (возврат средств)
-    # if state["status"] == "PAID":
-    #     raise HTTPException(status_code=400, detail="Нельзя отменить оплаченный заказ")
-    
-    # Создаем событие
-    payload = {
-        "cancelledAt": datetime.utcnow().isoformat(),
-        "reason": reason,
-        "previousStatus": state["status"],  # Запоминаем предыдущий статус
-        "refundAmount": state["totalAmount"] if state["status"] == "PAID" else 0.0  # Сумма возврата
-    }
-    
-    # Сохраняем в Event Store
-    event = save_event(order_id, "OrderCancelled", payload)
-    
-    # Публикуем в Kafka
-    publish_event_to_kafka(event)
-    
-    # Обновляем read-модель
-    update_read_model(order_id)
-    
-    print(f"[WRITE SIDE] Заказ {order_id} отменен (предыдущий статус: {state['status']})")
-    
-    return {"message": "Order cancelled", "orderId": order_id, "status": "CANCELLED"}
+    with tracer.start_as_current_span("cancel_order") as span:
+        span.set_attribute("order.id", order_id)
+        span.set_attribute("cancel.reason", reason)
+        
+        # Восстанавливаем состояние
+        state = rehydrate(order_id)
+        if not state:
+            logger.warning("order_not_found", order_id=order_id, service_name="order_service")
+            raise HTTPException(status_code=404, detail="Заказ не найден")
+        
+        # Проверяем бизнес-правила
+        if state["status"] == "CANCELLED":
+            logger.warning("order_already_cancelled", order_id=order_id, service_name="order_service")
+            raise HTTPException(status_code=400, detail="Заказ уже отменен")
+        
+        # Создаем событие
+        payload = {
+            "cancelledAt": datetime.utcnow().isoformat(),
+            "reason": reason,
+            "previousStatus": state["status"],
+            "refundAmount": state["totalAmount"] if state["status"] == "PAID" else 0.0
+        }
+        
+        # Сохраняем в Event Store
+        event = save_event(order_id, "OrderCancelled", payload)
+        
+        # Публикуем в Kafka
+        publish_event_to_kafka(event)
+        
+        # Обновляем read-модель
+        update_read_model(order_id)
+        
+        # БИЗНЕС-МЕТРИКА
+        ORDERS_CANCELLED_TOTAL.labels(reason=reason).inc()
+        
+        logger.info(
+            "order_cancelled",
+            order_id=order_id,
+            reason=reason,
+            previous_status=state["status"],
+            service_name="order_service"
+        )
+        
+        return {"message": "Order cancelled", "orderId": order_id, "status": "CANCELLED"}
 
-# READ SIDE (Запросы)
+# ==================== READ SIDE (Запросы) ====================
 
 @app.get(
     "/orders",
@@ -324,8 +521,9 @@ def cancel_order(order_id: str, reason: str = "Cancelled by user", user: dict = 
     }
 )
 def get_all_orders(user: dict = Depends(get_user)):
-    """Читает данные ТОЛЬКО из read-модели"""
-    return list(read_model.values())
+    with tracer.start_as_current_span("get_all_orders"):
+        logger.info("orders_listed", count=len(read_model), service_name="order_service")
+        return list(read_model.values())
 
 @app.get(
     "/orders/{order_id}",
@@ -338,10 +536,13 @@ def get_all_orders(user: dict = Depends(get_user)):
     }
 )
 def get_order_by_id(order_id: str, user: dict = Depends(get_user)):
-    """Читает данные ТОЛЬКО из read-модели"""
-    if order_id not in read_model:
-        raise HTTPException(status_code=404, detail="Заказ не найден")
-    return read_model[order_id]
+    with tracer.start_as_current_span("get_order_by_id") as span:
+        span.set_attribute("order.id", order_id)
+        
+        if order_id not in read_model:
+            logger.warning("order_not_found", order_id=order_id, service_name="order_service")
+            raise HTTPException(status_code=404, detail="Заказ не найден")
+        return read_model[order_id]
 
 @app.get(
     "/orders/{order_id}/events",
@@ -354,12 +555,15 @@ def get_order_by_id(order_id: str, user: dict = Depends(get_user)):
     }
 )
 def get_order_events(order_id: str, user: dict = Depends(get_user)):
-    """Прямой доступ к Event Store (для демонстрации)"""
-    if order_id not in event_store:
-        raise HTTPException(status_code=404, detail="Заказ не найден")
-    return event_store[order_id]
+    with tracer.start_as_current_span("get_order_events") as span:
+        span.set_attribute("order.id", order_id)
+        
+        if order_id not in event_store:
+            logger.warning("order_events_not_found", order_id=order_id, service_name="order_service")
+            raise HTTPException(status_code=404, detail="Заказ не найден")
+        return event_store[order_id]
 
-# HEALTH CHECK
+# ==================== HEALTH CHECK ====================
 
 @app.get(
     "/health",
@@ -374,7 +578,7 @@ def health_check():
         "read_model_size": len(read_model)
     }
 
-# RABBITMQ (Saga ЛР4)
+# ==================== RABBITMQ (Saga ЛР4) ====================
 
 def get_rabbitmq_connection():
     """Создание соединения с RabbitMQ"""
@@ -396,9 +600,18 @@ def publish_event_rabbitmq(routing_key, event_data):
             )
         )
         connection.close()
-        print(f"[RABBITMQ] Опубликовано событие: {routing_key} для orderId={event_data.get('orderId')}")
+        logger.info(
+            "rabbitmq_event_published",
+            routing_key=routing_key,
+            order_id=event_data.get('orderId'),
+            service_name="order_service"
+        )
     except Exception as e:
-        print(f"[RABBITMQ] Ошибка публикации: {e}")
+        logger.error(
+            "rabbitmq_publish_error",
+            error=str(e),
+            service_name="order_service"
+        )
 
 def consume_rabbitmq_events():
     """Подписка на события от Payment Service (Saga)"""
@@ -410,17 +623,22 @@ def consume_rabbitmq_events():
         queue_name = result.method.queue
         channel.queue_bind(exchange="saga_events", queue=queue_name, routing_key='PaymentCompleted')
         channel.queue_bind(exchange="saga_events", queue=queue_name, routing_key='PaymentFailed')
-        print("[RABBITMQ] Подписка на события: PaymentCompleted, PaymentFailed")
+        logger.info("rabbitmq_consumer_subscribed", service_name="order_service")
         
         def callback(ch, method, properties, body):
             try:
                 event = json.loads(body)
                 event_type = method.routing_key
                 order_id = event.get("orderId")
-                print(f"[RABBITMQ] Получено событие: {event_type} для orderId={order_id}")
+                logger.info(
+                    "rabbitmq_event_received",
+                    event_type=event_type,
+                    order_id=order_id,
+                    service_name="order_service"
+                )
                 
                 if order_id not in event_store:
-                    print(f"[RABBITMQ] Заказ {order_id} не найден в Event Store")
+                    logger.warning("order_not_found_in_event_store", order_id=order_id, service_name="order_service")
                     return
                 
                 # Обработка успешной оплаты
@@ -435,7 +653,8 @@ def consume_rabbitmq_events():
                         save_event(order_id, "OrderPaid", payload)
                         publish_event_to_kafka(event_store[order_id][-1])
                         update_read_model(order_id)
-                        print(f"[RABBITMQ] Заказ {order_id} переведен в статус PAID")
+                        ORDERS_PAID_TOTAL.inc()
+                        logger.info("order_paid_via_rabbitmq", order_id=order_id, service_name="order_service")
                 
                 # Обработка ошибки оплаты (КОМПЕНСАЦИЯ)
                 elif event_type == 'PaymentFailed':
@@ -448,7 +667,8 @@ def consume_rabbitmq_events():
                         save_event(order_id, "OrderCancelled", payload)
                         publish_event_to_kafka(event_store[order_id][-1])
                         update_read_model(order_id)
-                        print(f"[RABBITMQ] Заказ {order_id} переведен в статус CANCELLED (компенсация)")
+                        ORDERS_CANCELLED_TOTAL.labels(reason="payment_failed").inc()
+                        logger.info("order_cancelled_via_rabbitmq", order_id=order_id, service_name="order_service")
                         
                         # Публикуем событие OrderCancelled для Notification Service
                         cancel_event = {
@@ -460,12 +680,12 @@ def consume_rabbitmq_events():
                         publish_event_rabbitmq('OrderCancelled', cancel_event)
                         
             except Exception as e:
-                print(f"[RABBITMQ] Ошибка обработки события: {e}")
+                logger.error("rabbitmq_callback_error", error=str(e), service_name="order_service")
         
         channel.basic_consume(queue=queue_name, on_message_callback=callback, auto_ack=True)
         channel.start_consuming()
     except Exception as e:
-        print(f"[RABBITMQ] Ошибка подписки: {e}")
+        logger.error("rabbitmq_subscription_error", error=str(e), service_name="order_service")
         threading.Timer(5.0, consume_rabbitmq_events).start()
 
 # Запускаем RabbitMQ consumer в отдельном потоке
@@ -473,15 +693,21 @@ RABBITMQ_ENABLED = os.getenv("RABBITMQ_ENABLED", "false").lower() == "true"
 if RABBITMQ_ENABLED and pika is not None:
     threading.Thread(target=consume_rabbitmq_events, daemon=True).start()
 else:
-    print("[RABBITMQ] Отключена локально (RABBITMQ_ENABLED=false) — consumer пропущен")
-# CIRCUIT BREAKER (gRPC ЛР5)
+    logger.info("rabbitmq_disabled", service_name="order_service")
+
+# ==================== CIRCUIT BREAKER (gRPC ЛР5) ====================
 
 import payment_pb2
 import payment_pb2_grpc
 
 class CBLogger(pybreaker.CircuitBreakerListener):
     def state_change(self, breaker, old_state, new_state):
-        print(f"[ORDER CB] СОСТОЯНИЕ ИЗМЕНЕНО: {old_state} -> {new_state}")
+        logger.info(
+            "circuit_breaker_state_changed",
+            old_state=str(old_state),
+            new_state=str(new_state),
+            service_name="order_service"
+        )
 
 breaker = pybreaker.CircuitBreaker(
     fail_max=2,
@@ -491,31 +717,68 @@ breaker = pybreaker.CircuitBreaker(
 
 @breaker
 def call_payment_grpc(order_id: str, amount: float, simulate_failure: bool):
-    print(f"[ORDER CB] Попытка вызова gRPC. Текущее состояние: {breaker.current_state}")
-    try:
-        with grpc.insecure_channel('payment-service:50051') as channel:
-            stub = payment_pb2_grpc.PaymentServiceStub(channel)
-            request = payment_pb2.PaymentRequest(
+    with tracer.start_as_current_span("call_payment_grpc") as span:
+        span.set_attribute("order.id", order_id)
+        span.set_attribute("payment.amount", amount)
+        
+        logger.info(
+            "grpc_call_attempt",
+            order_id=order_id,
+            amount=amount,
+            breaker_state=str(breaker.current_state),
+            service_name="order_service"
+        )
+        
+        try:
+            start_time = time.time()
+            with grpc.insecure_channel('payment-service:50051') as channel:
+                stub = payment_pb2_grpc.PaymentServiceStub(channel)
+                request = payment_pb2.PaymentRequest(
+                    order_id=order_id,
+                    amount=amount,
+                    simulate_failure=simulate_failure
+                )
+                response = stub.CheckPaymentStatus(request, timeout=3.0)
+                duration = time.time() - start_time
+                
+                span.set_attribute("grpc.duration", duration)
+                span.set_attribute("grpc.status", response.status)
+                
+                PAYMENT_GRPC_CALLS_TOTAL.labels(status="success").inc()
+                
+                logger.info(
+                    "grpc_call_success",
+                    order_id=order_id,
+                    duration=round(duration, 3),
+                    service_name="order_service"
+                )
+                
+                return {
+                    "transaction_id": response.transaction_id,
+                    "status": response.status,
+                    "message": response.message
+                }
+        except grpc.RpcError as e:
+            span.set_attribute("error", True)
+            span.set_attribute("error.message", str(e))
+            PAYMENT_GRPC_CALLS_TOTAL.labels(status="error").inc()
+            logger.error(
+                "grpc_call_error",
                 order_id=order_id,
-                amount=amount,
-                simulate_failure=simulate_failure
+                error=str(e),
+                service_name="order_service"
             )
-            response = stub.CheckPaymentStatus(request, timeout=3.0)
-            print(f"[ORDER CB] Успешный ответ от gRPC.")
-            return {
-                "transaction_id": response.transaction_id,
-                "status": response.status,
-                "message": response.message
-            }
-    except grpc.RpcError as e:
-        print(f"[ORDER CB] gRPC Ошибка: {e.code()}. Состояние: {breaker.current_state}")
-        raise
+            raise
 
 def get_payment_with_fallback(order_id: str, amount: float, simulate_failure: bool):
     try:
         return call_payment_grpc(order_id, amount, simulate_failure)
     except pybreaker.CircuitBreakerError:
-        print(f"[ORDER CB] FALLBACK (цепь OPEN): заказ {order_id}", flush=True)
+        logger.warning(
+            "circuit_breaker_open_fallback",
+            order_id=order_id,
+            service_name="order_service"
+        )
         return {
             "transaction_id": "fallback-tx",
             "status": "PROCESSING",
@@ -523,7 +786,12 @@ def get_payment_with_fallback(order_id: str, amount: float, simulate_failure: bo
             "reason": "circuit_open"
         }
     except grpc.RpcError as e:
-        print(f"[ORDER CB] FALLBACK (ошибка RPC {e.code()}): заказ {order_id}", flush=True)
+        logger.warning(
+            "grpc_error_fallback",
+            order_id=order_id,
+            error=str(e),
+            service_name="order_service"
+        )
         return {
             "transaction_id": "fallback-tx",
             "status": "PROCESSING",
@@ -537,15 +805,16 @@ def get_payment_with_fallback(order_id: str, amount: float, simulate_failure: bo
     tags=["Testing LR5"]
 )
 def test_circuit_breaker(order_id: str, simulate_failure: bool = False, amount: float = 100.0):
-    result = get_payment_with_fallback(order_id, amount, simulate_failure)
-    is_success = result.get("status") == "SUCCESS"
-    return {
-        "circuit_state": breaker.current_state,
-        "success": is_success,
-        "result": result
-    }
+    with tracer.start_as_current_span("test_circuit_breaker"):
+        result = get_payment_with_fallback(order_id, amount, simulate_failure)
+        is_success = result.get("status") == "SUCCESS"
+        return {
+            "circuit_state": str(breaker.current_state),
+            "success": is_success,
+            "result": result
+        }
 
-# CONSUL REGISTRATION
+# ==================== CONSUL REGISTRATION ====================
 
 CONSUL_URL = "http://consul:8500"
 
@@ -563,16 +832,16 @@ def register_to_consul():
     }
     try:
         requests.put(f"{CONSUL_URL}/v1/agent/service/register", json=payload)
-        print(f"[ORDER] Сервис {INSTANCE_ID} зарегистрирован в Consul")
+        logger.info("consul_registered", instance=INSTANCE_ID, service_name="order_service")
     except Exception as e:
-        print(f"[ORDER] Ошибка регистрации в Consul: {e}")
+        logger.error("consul_registration_error", error=str(e), service_name="order_service")
 
 def deregister_from_consul():
     try:
         requests.put(f"{CONSUL_URL}/v1/agent/service/deregister/{INSTANCE_ID}")
-        print(f"[ORDER] Сервис {INSTANCE_ID} удален из Consul")
+        logger.info("consul_deregistered", instance=INSTANCE_ID, service_name="order_service")
     except Exception as e:
-        print(f"[ORDER] Ошибка дерегистрации из Consul: {e}")
+        logger.error("consul_deregistration_error", error=str(e), service_name="order_service")
 
 atexit.register(deregister_from_consul)
 register_to_consul()

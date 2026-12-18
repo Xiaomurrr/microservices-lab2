@@ -1,18 +1,78 @@
-from fastapi import FastAPI, HTTPException, Depends
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from pydantic import BaseModel
-from passlib.context import CryptContext
+import os
+import time
 import jwt
 from datetime import datetime, timedelta, timezone
-import os
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.security import HTTPBearer
+from pydantic import BaseModel
+from passlib.context import CryptContext
 from dotenv import load_dotenv
-from fastapi import Request
+
+# Observability imports
+from opentelemetry import trace, context
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.propagate import set_global_textmap, extract
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+from prometheus_client import Counter, Histogram, generate_latest, CONTENT_TYPE_LATEST
+import structlog
 
 load_dotenv()
 
+# JSON Logging configuration
+structlog.configure(
+    processors=[
+        structlog.stdlib.add_log_level,
+        structlog.stdlib.add_logger_name,
+        structlog.processors.TimeStamper(fmt="iso"),
+        structlog.processors.JSONRenderer(),
+    ],
+    wrapper_class=structlog.stdlib.BoundLogger,
+    context_class=dict,
+    logger_factory=structlog.stdlib.LoggerFactory(),
+)
+logger = structlog.get_logger("auth_service")
+
+# OpenTelemetry initialization
+JAEGER_ENDPOINT = os.getenv("JAEGER_ENDPOINT", "http://jaeger:4318/v1/traces")
+provider = TracerProvider()
+exporter = OTLPSpanExporter(endpoint=JAEGER_ENDPOINT)
+provider.add_span_processor(BatchSpanProcessor(exporter))
+trace.set_tracer_provider(provider)
+set_global_textmap(TraceContextTextMapPropagator())
+tracer = trace.get_tracer("auth_service")
+
+# Prometheus metrics
+HTTP_REQUESTS_TOTAL = Counter(
+    "http_requests_total",
+    "Total HTTP requests",
+    ["method", "endpoint", "status"]
+)
+HTTP_REQUEST_DURATION = Histogram(
+    "http_request_duration_seconds",
+    "HTTP request duration in seconds",
+    ["method", "endpoint"]
+)
+ERRORS_TOTAL = Counter(
+    "errors_total",
+    "Total errors",
+    ["service", "error_type"]
+)
+AUTH_LOGINS_TOTAL = Counter(
+    "auth_logins_total",
+    "Total login attempts",
+    ["status"]
+)
+AUTH_REGISTRATIONS_TOTAL = Counter(
+    "auth_registrations_total",
+    "Total registrations",
+    ["status"]
+)
+
 app = FastAPI(
     title="Auth Service API",
-    description="Микросервис аутентификации. Предоставляет регистрацию, вход по JWT и защиту эндпоинтов.",
+    description="Микросервис аутентификации. Предоставляет регистрацию, вход по JWT и защиту эндпоинтов. + Observability",
     version="1.0.0",
     root_path="/auth",
     docs_url="/docs",
@@ -21,17 +81,62 @@ app = FastAPI(
 
 security = HTTPBearer()
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
-
-# In-memory хранилище пользователей
 users_db = {}
-
-# Секретный ключ из переменных окружения
 SECRET_KEY = os.getenv("JWT_SECRET", "fallback_secret_change_me")
 ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 60  # 1 час
+ACCESS_TOKEN_EXPIRE_MINUTES = 60
+
+# Metrics middleware
+@app.middleware("http")
+async def metrics_middleware(request: Request, call_next):
+    start_time = time.time()
+    carrier = dict(request.headers)
+    ctx = extract(carrier)
+    token = context.attach(ctx)
+
+    try:
+        response = await call_next(request)
+        duration = time.time() - start_time
+        status = str(response.status_code)
+
+        HTTP_REQUESTS_TOTAL.labels(
+            method=request.method,
+            endpoint=request.url.path,
+            status=status
+        ).inc()
+        HTTP_REQUEST_DURATION.labels(
+            method=request.method,
+            endpoint=request.url.path
+        ).observe(duration)
+
+        current_span = trace.get_current_span()
+        trace_id = format(current_span.get_span_context().trace_id, '032x') if current_span.is_recording() else "none"
+
+        logger.info(
+            "request_processed",
+            method=request.method,
+            endpoint=request.url.path,
+            status=status,
+            duration=round(duration, 3),
+            trace_id=trace_id,
+            service_name="auth_service"
+        )
+        return response
+    except Exception as e:
+        ERRORS_TOTAL.labels(service="auth_service", error_type=type(e).__name__).inc()
+        raise
+    finally:
+        context.detach(token)
+
+# Metrics endpoint
+@app.get("/metrics")
+async def metrics():
+    return Response(
+        content=generate_latest(),
+        media_type=CONTENT_TYPE_LATEST
+    )
 
 def create_token(data: dict):
-    """Генерация JWT с claims: sub, role, exp"""
     to_encode = data.copy()
     expire = datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     to_encode.update({"exp": expire})
@@ -41,91 +146,80 @@ def create_token(data: dict):
 class UserRegister(BaseModel):
     username: str
     password: str
-    role: str = "user"  # По умолчанию роль "user"
+    role: str = "user"
 
 class UserLogin(BaseModel):
     username: str
     password: str
 
-@app.post(
-    "/register",
-    summary="Регистрация нового пользователя",
-    description="Принимает username, password, role (по умолчанию 'user'). Хеширует пароль bcrypt и сохраняет в in-memory хранилище.",
-    tags=["Auth"],
-    status_code=201,
-    responses={
-        400: {"description": "Пользователь с таким именем уже существует"}
-    }
-)
+@app.post("/register", status_code=201)
 def register(user: UserRegister):
-    if user.username in users_db:
-        raise HTTPException(status_code=400, detail="Пользователь уже зарегистрирован")
+    with tracer.start_as_current_span("register_user") as span:
+        span.set_attribute("user.username", user.username)
+        span.set_attribute("user.role", user.role)
 
-    # Хешируем пароль (НЕ храним в открытом виде!)
-    hashed_password = pwd_context.hash(user.password)
-    users_db[user.username] = {
-        "password": hashed_password,
-        "role": user.role  # Сохраняем роль
-    }
+        if user.username in users_db:
+            AUTH_REGISTRATIONS_TOTAL.labels(status="failed_exists").inc()
+            logger.warning("user_already_exists", username=user.username, service_name="auth_service")
+            raise HTTPException(status_code=400, detail="Пользователь уже зарегистрирован")
 
-    return {"message": "Пользователь успешно зарегистрирован", "username": user.username, "role": user.role}
+        hashed_password = pwd_context.hash(user.password)
+        users_db[user.username] = {
+            "password": hashed_password,
+            "role": user.role
+        }
+        AUTH_REGISTRATIONS_TOTAL.labels(status="success").inc()
+        logger.info("user_registered", username=user.username, role=user.role, service_name="auth_service")
+        return {"message": "Пользователь успешно зарегистрирован", "username": user.username, "role": user.role}
 
-@app.post(
-    "/login",
-    summary="Аутентификация (Вход)",
-    description="Проверяет учетные данные и возвращает JWT-токен с claims: sub (userId), role, exp.",
-    tags=["Auth"],
-    responses={
-        401: {"description": "Неверный логин или пароль"}
-    }
-)
+@app.post("/login")
 def login(user: UserLogin):
-    if user.username not in users_db:
-        raise HTTPException(status_code=401, detail="Неверный логин или пароль")
+    with tracer.start_as_current_span("login_user") as span:
+        span.set_attribute("user.username", user.username)
 
-    stored_user = users_db[user.username]
+        if user.username not in users_db:
+            AUTH_LOGINS_TOTAL.labels(status="failed_not_found").inc()
+            logger.warning("login_failed_not_found", username=user.username, service_name="auth_service")
+            raise HTTPException(status_code=401, detail="Неверный логин или пароль")
 
-    # Проверяем пароль через bcrypt
-    if not pwd_context.verify(user.password, stored_user["password"]):
-        raise HTTPException(status_code=401, detail="Неверный логин или пароль")
+        stored_user = users_db[user.username]
+        if not pwd_context.verify(user.password, stored_user["password"]):
+            AUTH_LOGINS_TOTAL.labels(status="failed_wrong_password").inc()
+            logger.warning("login_failed_wrong_password", username=user.username, service_name="auth_service")
+            raise HTTPException(status_code=401, detail="Неверный логин или пароль")
 
-    # Генерируем JWT с claims: sub, role, exp
-    access_token = create_token(data={
-        "sub": user.username,
-        "role": stored_user["role"]  # Добавляем роль в токен
-    })
-    
-    return {
-        "access_token": access_token,
-        "token_type": "bearer",
-        "role": stored_user["role"]
-    }
+        access_token = create_token(data={
+            "sub": user.username,
+            "role": stored_user["role"]
+        })
+        AUTH_LOGINS_TOTAL.labels(status="success").inc()
+        logger.info("login_success", username=user.username, role=stored_user["role"], service_name="auth_service")
+        return {
+            "access_token": access_token,
+            "token_type": "bearer",
+            "role": stored_user["role"]
+        }
 
-@app.get(
-    "/me",
-    summary="Получить данные текущего пользователя",
-    description="Принимает заголовок X-User-Id от Gateway и возвращает данные пользователя.",
-    tags=["Auth"],
-    responses={
-        401: {"description": "Заголовок X-User-Id отсутствует"}
-    }
-)
+@app.get("/me")
 def get_me(request: Request):
-    # Получаем userId из заголовка, переданного Gateway
-    user_id = request.headers.get("X-User-Id")
-    user_role = request.headers.get("X-User-Role")
-    
-    if not user_id:
-        raise HTTPException(status_code=401, detail="Заголовок X-User-Id отсутствует")
-    
-    if user_id not in users_db:
-        raise HTTPException(status_code=404, detail="Пользователь не найден")
-    
-    return {
-        "username": user_id,
-        "role": user_role,
-        "message": "Успешная авторизация"
-    }
+    with tracer.start_as_current_span("get_me") as span:
+        user_id = request.headers.get("X-User-Id")
+        user_role = request.headers.get("X-User-Role")
+
+        if not user_id:
+            logger.warning("missing_user_id_header", service_name="auth_service")
+            raise HTTPException(status_code=401, detail="Заголовок X-User-Id отсутствует")
+
+        if user_id not in users_db:
+            logger.warning("user_not_found_in_db", username=user_id, service_name="auth_service")
+            raise HTTPException(status_code=404, detail="Пользователь не найден")
+
+        logger.info("user_profile_retrieved", username=user_id, service_name="auth_service")
+        return {
+            "username": user_id,
+            "role": user_role,
+            "message": "Успешная авторизация"
+        }
 
 @app.get("/debug/secret")
 def debug_secret():

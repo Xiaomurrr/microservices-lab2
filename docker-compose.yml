@@ -1,11 +1,15 @@
 version: "3.8"
 
 services:
+  
+  
   consul:
     image: hashicorp/consul:latest
     command: agent -dev -client=0.0.0.0
     ports:
       - "8500:8500"
+    networks:
+      - lab-net
 
   rabbitmq:
     image: rabbitmq:3-management
@@ -20,8 +24,9 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    networks:
+      - lab-net
 
-  # ==================== KAFKA (ЛР6) ====================
   zookeeper:
     image: confluentinc/cp-zookeeper:7.5.0
     environment:
@@ -34,6 +39,8 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    networks:
+      - lab-net
 
   kafka:
     image: confluentinc/cp-kafka:7.5.0
@@ -58,46 +65,69 @@ services:
       timeout: 10s
       retries: 10
       start_period: 30s
+    networks:
+      - lab-net
 
   kafka-ui:
     image: provectuslabs/kafka-ui:latest
     depends_on:
       - kafka
     ports:
-      - "8080:8080"
+      - "8081:8080" 
     environment:
       KAFKA_CLUSTERS_0_NAME: local
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
       KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
+    networks:
+      - lab-net
 
-  # ==================== СУЩЕСТВУЮЩИЕ СЕРВИСЫ ====================
+
   auth-service:
     build: ./auth_service
+    container_name: auth_service
+    ports:
+      - "8001:8001"
+    environment:
+      - JWT_SECRET=lab7_super_secret_key_2026_change_me
     depends_on:
       - consul
+    networks:
+      - lab-net
 
   catalog-1:
     build: ./catalog_service
+    container_name: catalog_1
     environment:
       - INSTANCE_NAME=catalog-1
+      - JWT_SECRET=lab7_super_secret_key_2026_change_me
     depends_on:
       - consul
+    networks:
+      - lab-net
 
   catalog-2:
     build: ./catalog_service
+    container_name: catalog_2
     environment:
       - INSTANCE_NAME=catalog-2
+      - JWT_SECRET=lab7_super_secret_key_2026_change_me
     depends_on:
       - consul
+    networks:
+      - lab-net
 
   order-service:
     build: ./order_service
+    container_name: order_service
     ports:
-      - "8001:8000"
+      - "8003:8000"
     environment:
       - INSTANCE_NAME=order-1
+      - JWT_SECRET=lab7_super_secret_key_2026_change_me
       - RABBITMQ_HOST=rabbitmq
       - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
+      - KAFKA_ENABLED=true
+      - RABBITMQ_ENABLED=true
     depends_on:
       consul:
         condition: service_started
@@ -105,9 +135,29 @@ services:
         condition: service_healthy
       kafka:
         condition: service_healthy
+    networks:
+      - lab-net
+
+  api-gateway:
+    build: ./api_gateway
+    container_name: api_gateway
+    ports:
+      - "8080:8080"
+    environment:
+      - JWT_SECRET=lab7_super_secret_key_2026_change_me
+      - AUTH_SERVICE_URL=http://auth-service:8000
+      - CATALOG_SERVICE_URL=http://catalog-1:8000
+      - ORDER_SERVICE_URL=http://order-service:8000
+    depends_on:
+      - auth-service
+      - catalog-1
+      - order-service
+    networks:
+      - lab-net
 
   payment-service:
     build: ./payment_service
+    container_name: payment_service
     ports:
       - "8002:8000"
       - "50051:50051"
@@ -116,38 +166,49 @@ services:
       - PYTHONUNBUFFERED=1
     depends_on:
       - rabbitmq
+    networks:
+      - lab-net
 
   notification-service:
     build: ./notification_service
+    container_name: notification_service
     ports:
-      - "8003:8000"
+      - "8004:8000"
     environment:
       - RABBITMQ_HOST=rabbitmq
     depends_on:
       - rabbitmq
+    networks:
+      - lab-net
 
-  # ==================== АНАЛИТИКА (ЛР6) ====================
   analytics-service:
     build: ./analytics_service
+    container_name: analytics_service
     ports:
-      - "8004:8000"
+      - "8005:8000"
     environment:
       - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
       - PYTHONUNBUFFERED=1
     depends_on:
       kafka:
         condition: service_healthy
+    networks:
+      - lab-net
 
   graphql-gateway:
     build: ./graphql_gateway
+    container_name: graphql_gateway
     ports:
-      - "8005:8000"
+      - "8006:8000"
     depends_on:
       - order-service
       - catalog-1
+    networks:
+      - lab-net
 
   nginx:
     image: nginx:latest
+    container_name: nginx
     ports:
       - "80:80"
     volumes:
@@ -158,3 +219,65 @@ services:
       - catalog-2
       - order-service
       - graphql-gateway
+    networks:
+      - lab-net
+
+  #  OBSERVABILITY (ЛР 8)
+
+  loki:
+    image: grafana/loki:2.9.0
+    container_name: loki
+    ports:
+      - "3100:3100"
+    networks:
+      - lab-net
+
+  promtail:
+    image: grafana/promtail:2.9.0
+    container_name: promtail
+    volumes:
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+      - ./promtail-config.yml:/etc/promtail/config.yml
+    depends_on:
+      - loki
+    networks:
+      - lab-net
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.50
+    container_name: jaeger
+    ports:
+      - "16686:16686"  # Jaeger UI
+      - "4318:4318"    # OTLP HTTP
+    environment:
+      - COLLECTOR_OTLP_ENABLED=true
+    networks:
+      - lab-net
+
+  prometheus:
+    image: prom/prometheus:v2.47.0
+    container_name: prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+    networks:
+      - lab-net
+
+  grafana:
+    image: grafana/grafana:10.1.0
+    container_name: grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+    depends_on:
+      - prometheus
+      - loki
+      - jaeger
+    networks:
+      - lab-net
+
+networks:
+  lab-net:
+    driver: bridge
