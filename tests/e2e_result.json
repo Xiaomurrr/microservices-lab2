@@ -1,0 +1,26 @@
+{
+  "username": "e2e_user_f6d26eb5",
+  "orderId": "651c611f-e90e-41db-8970-09dbba1b0623",
+  "status": "CONFIRMED",
+  "totalAmount": 1499.0,
+  "notification": {
+    "eventType": "PaymentCompleted",
+    "orderId": "651c611f-e90e-41db-8970-09dbba1b0623",
+    "transactionId": "0e921ce9-35fb-460f-b3a7-8e5e5632d792",
+    "message": "Оплата заказа 651c611f-e90e-41db-8970-09dbba1b0623 успешна (Транзакция: 0e921ce9-35fb-460f-b3a7-8e5e5632d792)",
+    "receivedAt": "2026-12-23T14:45:38"
+  },
+  "analytics": {
+    "total_orders": 2,
+    "total_paid_amount": 2998.0,
+    "status_counts": {
+      "CREATED": 0,
+      "PAID": 2,
+      "CANCELLED": 0
+    },
+    "average_order_amount": 1499.0
+  },
+  "traceId": "56f49eda3ee34255b3d4cd52d2bd3985",
+  "elapsedSeconds": 1.46,
+  "timestamp": "2026-12-23T14:45:39.076785Z"
+}

@@ -1,0 +1,12 @@
+apiVersion: 1
+
+providers:
+  - name: 'Lab9 Dashboards'
+    orgId: 1
+    folder: 'ЛР9'
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 10
+    allowUiUpdates: true
+    options:
+      path: /var/lib/grafana/dashboards

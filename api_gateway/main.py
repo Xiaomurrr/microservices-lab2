@@ -2,7 +2,7 @@ from fastapi import FastAPI, Request, HTTPException, Depends
 from fastapi.responses import JSONResponse, Response
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel
-import httpx, jwt, os, time, logging
+import httpx, jwt, os, time, logging, itertools
 from dotenv import load_dotenv
 
 # OBSERVABILITY IMPORTS
@@ -69,13 +69,26 @@ ERRORS_TOTAL = Counter(
 app = FastAPI(title="API Gateway", description="JWT + RBAC + Rate Limiting + Observability", version="1.0.0")
 security = HTTPBearer()
 
-# CONFIG (ПРАВИЛЬНЫЕ ПОРТЫ ВНУТРИ КОНТЕЙНЕРОВ)
+# CONFIG
 SECRET_KEY = os.getenv("JWT_SECRET", "fallback_secret_change_me")
 ALGORITHM = "HS256"
 
 AUTH_SERVICE_URL = os.getenv("AUTH_SERVICE_URL", "http://auth-service:8001")
-CATALOG_SERVICE_URL = os.getenv("CATALOG_SERVICE_URL", "http://catalog-1:8000")
+
+# ROUND-ROBIN для Catalog
+CATALOG_URLS = os.getenv(
+    "CATALOG_SERVICE_URLS",
+    "http://catalog-1:8000,http://catalog-2:8000"
+).split(",")
+_catalog_cycle = itertools.cycle(CATALOG_URLS)
+
+def get_catalog_url():
+    return next(_catalog_cycle)
+
 ORDER_SERVICE_URL = os.getenv("ORDER_SERVICE_URL", "http://order-service:8000")
+PAYMENT_SERVICE_URL = os.getenv("PAYMENT_SERVICE_URL", "http://payment-service:8000")
+NOTIFICATION_SERVICE_URL = os.getenv("NOTIFICATION_SERVICE_URL", "http://notification-service:8000")
+ANALYTICS_SERVICE_URL = os.getenv("ANALYTICS_SERVICE_URL", "http://analytics-service:8000")
 
 # MODELS
 class RegisterRequest(BaseModel):
@@ -99,9 +112,14 @@ class OrderCreate(BaseModel):
 
 # RATE LIMIT MIDDLEWARE
 _rl_store: dict = {}
-WINDOW = 15 * 60
-LIMIT_GLOBAL = 100
-LIMIT_LOGIN = 5
+WINDOW = int(os.getenv("RATE_LIMIT_WINDOW", "900"))
+LIMIT_GLOBAL = int(os.getenv("RATE_LIMIT_GLOBAL", "1000"))
+LIMIT_LOGIN = int(os.getenv("RATE_LIMIT_LOGIN", "100"))
+
+# HEALTH CHECK
+@app.get("/health")
+async def health():
+    return {"status": "healthy", "service": "api_gateway"}
 
 @app.middleware("http")
 async def rate_limit_mw(request: Request, call_next):
@@ -142,7 +160,6 @@ async def rate_limit_mw(request: Request, call_next):
 async def metrics_middleware(request: Request, call_next):
     start_time = time.time()
     
-    # Извлекаем trace context из входящих заголовков
     carrier = dict(request.headers)
     ctx = extract(carrier)
     token = context.attach(ctx)
@@ -163,7 +180,6 @@ async def metrics_middleware(request: Request, call_next):
             endpoint=request.url.path
         ).observe(duration)
         
-        # Логируем запрос
         current_span = trace.get_current_span()
         trace_id = format(current_span.get_span_context().trace_id, '032x') if current_span.is_recording() else "none"
         
@@ -197,20 +213,17 @@ async def validate_jwt(credentials: HTTPAuthorizationCredentials = Depends(secur
         logger.warning("jwt_invalid")
         raise HTTPException(status_code=401, detail="Невалидный токен")
 
-# PROXY HELPER С PROPAGATION (ПУТИ БЕЗ ROOT_PATH)
+# PROXY HELPER С PROPAGATION
 async def _proxy(method, url, headers=None, body=None, operation_name="proxy_call"):
-    # Создаем span для этого вызова
     with tracer.start_as_current_span(operation_name) as span:
         span.set_attribute("http.method", method)
         span.set_attribute("http.url", url)
         
-        # Inject trace context в заголовки для propagation
         carrier = {}
         inject(carrier)
         
-        # Мерджим заголовки
         merged_headers = headers or {}
-        merged_headers.update(carrier)  # Добавляем traceparent
+        merged_headers.update(carrier)
         
         try:
             async with httpx.AsyncClient(timeout=10.0) as c:
@@ -252,7 +265,7 @@ async def metrics():
         media_type=CONTENT_TYPE_LATEST
     )
 
-# AUTH ROUTES (ПУТИ БЕЗ /auth/ — root_path на стороне сервиса)
+# AUTH ROUTES
 @app.post("/auth/register", status_code=201)
 async def auth_register(user: RegisterRequest):
     with tracer.start_as_current_span("auth_register"):
@@ -286,17 +299,24 @@ async def auth_me(payload: dict = Depends(validate_jwt)):
             operation_name="auth_me_proxy"
         )
 
-# CATALOG ROUTES (ПУТИ БЕЗ /catalog/)
+# CATALOG ROUTES (ROUND-ROBIN)
 @app.get("/products")
 async def get_products(payload: dict = Depends(validate_jwt)):
     with tracer.start_as_current_span("get_products"):
         h = {"X-User-Id": payload.get("sub"), "X-User-Role": payload.get("role")}
-        return await _proxy(
-            "GET", 
-            f"{CATALOG_SERVICE_URL}/products", 
-            headers=h,
-            operation_name="get_products_proxy"
-        )
+        for attempt in range(2):
+            try:
+                url = f"{get_catalog_url()}/products"
+                return await _proxy(
+                    "GET", url,
+                    headers=h,
+                    operation_name="get_products_proxy"
+                )
+            except HTTPException as exc:
+                if exc.status_code == 502 and attempt == 0:
+                    logger.warning("catalog_retry", attempt=attempt)
+                    continue
+                raise
 
 @app.post("/products", status_code=201)
 async def create_product(p: ProductCreate, payload: dict = Depends(validate_jwt)):
@@ -304,7 +324,7 @@ async def create_product(p: ProductCreate, payload: dict = Depends(validate_jwt)
         h = {"X-User-Id": payload.get("sub"), "X-User-Role": payload.get("role")}
         return await _proxy(
             "POST", 
-            f"{CATALOG_SERVICE_URL}/products", 
+            f"{get_catalog_url()}/products", 
             headers=h, 
             body=p.model_dump(),
             operation_name="create_product_proxy"
@@ -316,12 +336,12 @@ async def delete_product(pid: int, payload: dict = Depends(validate_jwt)):
         h = {"X-User-Id": payload.get("sub"), "X-User-Role": payload.get("role")}
         return await _proxy(
             "DELETE", 
-            f"{CATALOG_SERVICE_URL}/products/{pid}", 
+            f"{get_catalog_url()}/products/{pid}", 
             headers=h,
             operation_name="delete_product_proxy"
         )
 
-# ORDER ROUTES (ПУТИ БЕЗ ДУБЛЯ /orders/orders)
+# ORDER ROUTES
 @app.post("/orders", status_code=201)
 async def create_order(o: OrderCreate, payload: dict = Depends(validate_jwt)):
     with tracer.start_as_current_span("create_order"):
@@ -372,3 +392,48 @@ async def cancel_order(order_id: str, reason: str = "Cancelled by user", payload
             headers=h,
             operation_name="cancel_order_proxy"
         )
+
+@app.get("/orders/{order_id}")
+async def get_order_by_id(order_id: str, payload: dict = Depends(validate_jwt)):
+    with tracer.start_as_current_span("get_order_by_id"):
+        h = {"X-User-Id": payload.get("sub"), "X-User-Role": payload.get("role")}
+        return await _proxy(
+            "GET",
+            f"{ORDER_SERVICE_URL}/orders/{order_id}",
+            headers=h,
+            operation_name="get_order_by_id_proxy"
+        )
+
+@app.get("/orders/{order_id}/events")
+async def get_order_events(order_id: str, payload: dict = Depends(validate_jwt)):
+    with tracer.start_as_current_span("get_order_events"):
+        h = {"X-User-Id": payload.get("sub"), "X-User-Role": payload.get("role")}
+        return await _proxy(
+            "GET",
+            f"{ORDER_SERVICE_URL}/orders/{order_id}/events",
+            headers=h,
+            operation_name="get_order_events_proxy"
+        )
+
+# OBSERVABILITY / INTEGRATION ROUTES
+@app.get("/analytics/summary")
+async def analytics_summary():
+    with tracer.start_as_current_span("analytics_summary"):
+        return await _proxy(
+            "GET",
+            f"{ANALYTICS_SERVICE_URL}/summary",
+            operation_name="analytics_summary_proxy"
+        )
+
+@app.get("/notifications")
+async def notifications_list():
+    with tracer.start_as_current_span("notifications_list"):
+        return await _proxy(
+            "GET",
+            f"{NOTIFICATION_SERVICE_URL}/notifications",
+            operation_name="notifications_list_proxy"
+        )
+
+@app.get("/payments/health")
+async def payments_health():
+    return await _proxy("GET", f"{PAYMENT_SERVICE_URL}/health", operation_name="payments_health_proxy")

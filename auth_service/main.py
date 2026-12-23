@@ -1,5 +1,7 @@
 import os
 import time
+import atexit
+import requests
 import jwt
 from datetime import datetime, timedelta, timezone
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -223,6 +225,33 @@ def get_me(request: Request):
             "message": "Успешная авторизация"
         }
 
-@app.get("/debug/secret")
-def debug_secret():
-    return {"service": "auth", "secret": SECRET_KEY}
+@app.get("/health")
+def health_check():
+    return {"status": "healthy", "service": "auth-service", "users": len(users_db)}
+
+# CONSUL REGISTRATION
+CONSUL_URL = os.getenv("CONSUL_URL", "http://consul:8500")
+CONSUL_HOST = os.getenv("INSTANCE_HOST", "auth-service")
+
+def register_to_consul():
+    payload = {
+        "Name": "auth-service",
+        "ID": "auth-service-1",
+        "Address": CONSUL_HOST,
+        "Port": 8001,
+        "Check": {"HTTP": f"http://{CONSUL_HOST}:8001/health", "Interval": "10s", "Timeout": "5s"}
+    }
+    try:
+        r = requests.put(f"{CONSUL_URL}/v1/agent/service/register", json=payload, timeout=2)
+        logger.info("consul_registered", status=r.status_code, service_name="auth_service")
+    except Exception as e:
+        logger.error("consul_registration_error", error=str(e), service_name="auth_service")
+
+def deregister_from_consul():
+    try:
+        requests.put(f"{CONSUL_URL}/v1/agent/service/deregister/auth-service-1", timeout=2)
+    except Exception:
+        pass
+
+atexit.register(deregister_from_consul)
+register_to_consul()

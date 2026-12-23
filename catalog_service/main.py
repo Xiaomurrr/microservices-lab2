@@ -268,15 +268,21 @@ def delete_product(product_id: int, user: dict = Depends(require_admin)):
         )
         return {"message": "Товар удален"}
 
+@app.get("/health")
+def health_check():
+    return {"status": "healthy", "instance": INSTANCE_ID, "products": len(products_db)}
+
 # Consul registration
-CONSUL_URL = "http://consul:8500"
+CONSUL_URL = os.getenv("CONSUL_URL", "http://consul:8500")
+CONSUL_HOST = os.getenv("INSTANCE_HOST", INSTANCE_ID)
 
 def register_to_consul():
     payload = {
         "Name": "catalog-service",
         "ID": INSTANCE_ID,
-        "Address": "catalog-service",
-        "Port": 8000
+        "Address": CONSUL_HOST,
+        "Port": 8000,
+        "Check": {"HTTP": f"http://{CONSUL_HOST}:8000/health", "Interval": "10s", "Timeout": "5s"}
     }
     try:
         requests.put(f"{CONSUL_URL}/v1/agent/service/register", json=payload)

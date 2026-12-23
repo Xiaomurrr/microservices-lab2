@@ -214,3 +214,32 @@ threading.Thread(target=start_grpc_server, daemon=True).start()
 @app.get("/health")
 def health_check():
     return {"status": "healthy", "service": "payment-service"}
+
+# CONSUL REGISTRATION
+import requests
+import atexit
+
+CONSUL_URL = os.getenv("CONSUL_URL", "http://consul:8500")
+
+def register_to_consul():
+    payload = {
+        "Name": "payment-service",
+        "ID": "payment-service-1",
+        "Address": "payment-service",
+        "Port": 8000,
+        "Check": {"HTTP": "http://payment-service:8000/health", "Interval": "10s", "Timeout": "5s"}
+    }
+    try:
+        requests.put(f"{CONSUL_URL}/v1/agent/service/register", json=payload, timeout=2)
+        logger.info("consul_registered", service_name="payment_service")
+    except Exception as e:
+        logger.error("consul_registration_error", error=str(e), service_name="payment_service")
+
+def deregister_from_consul():
+    try:
+        requests.put(f"{CONSUL_URL}/v1/agent/service/deregister/payment-service-1", timeout=2)
+    except Exception:
+        pass
+
+atexit.register(deregister_from_consul)
+register_to_consul()

@@ -1,0 +1,124 @@
+{
+  "info": {
+    "_postman_id": "b9e9a1c4-3d55-4a2e-9f31-lab9integration",
+    "name": "ЛР9 — Финальная интеграция (E2E сценарий)",
+    "description": "Полный бизнес-процесс: регистрация -> логин JWT -> каталог -> заказ -> оплата (RabbitMQ) -> статус CONFIRMED -> уведомление -> аналитика (Kafka). Переменная baseUrl по умолчанию http://localhost:8080.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:8080" },
+    { "key": "username", "value": "e2e_postman_user" },
+    { "key": "password", "value": "password123" },
+    { "key": "token", "value": "" },
+    { "key": "orderId", "value": "" }
+  ],
+  "item": [
+    {
+      "name": "1. Регистрация пользователя",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": { "mode": "raw", "raw": "{\n  \"username\": \"{{username}}\",\n  \"password\": \"{{password}}\",\n  \"role\": \"user\"\n}" },
+        "url": { "raw": "{{baseUrl}}/auth/register", "host": ["{{baseUrl}}"], "path": ["auth", "register"] }
+      },
+      "event": [
+        { "listen": "test", "script": { "exec": ["pm.test('201 Created', () => pm.response.to.have.status(201));"] } }
+      ]
+    },
+    {
+      "name": "2. Логин и получение JWT",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": { "mode": "raw", "raw": "{\n  \"username\": \"{{username}}\",\n  \"password\": \"{{password}}\"\n}" },
+        "url": { "raw": "{{baseUrl}}/auth/login", "host": ["{{baseUrl}}"], "path": ["auth", "login"] }
+      },
+      "event": [
+        { "listen": "test", "script": { "exec": [
+          "pm.test('200 OK', () => pm.response.to.have.status(200));",
+          "const j = pm.response.json();",
+          "pm.expect(j.access_token).to.be.a('string');",
+          "pm.collectionVariables.set('token', j.access_token);"
+        ] } }
+      ]
+    },
+    {
+      "name": "3. Просмотр товаров",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "Authorization", "value": "Bearer {{token}}" }],
+        "url": { "raw": "{{baseUrl}}/products", "host": ["{{baseUrl}}"], "path": ["products"] }
+      },
+      "event": [
+        { "listen": "test", "script": { "exec": [
+          "pm.test('200 OK', () => pm.response.to.have.status(200));",
+          "const j = pm.response.json();",
+          "pm.expect(j.products).to.be.an('array');",
+          "if (j.products.length) pm.collectionVariables.set('productId', j.products[0].id);"
+        ] } }
+      ]
+    },
+    {
+      "name": "4. Создание заказа",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Authorization", "value": "Bearer {{token}}" }
+        ],
+        "body": { "mode": "raw", "raw": "{\n  \"userId\": \"{{username}}\",\n  \"items\": [{ \"productId\": 1, \"quantity\": 1 }],\n  \"totalAmount\": 1499.0\n}" },
+        "url": { "raw": "{{baseUrl}}/orders", "host": ["{{baseUrl}}"], "path": ["orders"] }
+      },
+      "event": [
+        { "listen": "test", "script": { "exec": [
+          "pm.test('201 Created', () => pm.response.to.have.status(201));",
+          "pm.collectionVariables.set('orderId', pm.response.json().orderId);"
+        ] } }
+      ]
+    },
+    {
+      "name": "5. Проверка статуса CONFIRMED (после PaymentCompleted)",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "Authorization", "value": "Bearer {{token}}" }],
+        "url": { "raw": "{{baseUrl}}/orders/{{orderId}}", "host": ["{{baseUrl}}"], "path": ["orders", "{{orderId}}"] }
+      },
+      "event": [
+        { "listen": "test", "script": { "exec": [
+          "pm.test('200 OK', () => pm.response.to.have.status(200));",
+          "pm.test('Order CONFIRMED', () => pm.expect(pm.response.json().status).to.eql('CONFIRMED'));"
+        ] } }
+      ]
+    },
+    {
+      "name": "6. Проверка уведомления",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": { "raw": "{{baseUrl}}/notifications", "host": ["{{baseUrl}}"], "path": ["notifications"] }
+      },
+      "event": [
+        { "listen": "test", "script": { "exec": [
+          "pm.test('200 OK', () => pm.response.to.have.status(200));",
+          "pm.test('PaymentCompleted notification exists', () => pm.expect(pm.response.text()).to.include('PaymentCompleted'));"
+        ] } }
+      ]
+    },
+    {
+      "name": "7. Проверка аналитики",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": { "raw": "{{baseUrl}}/analytics/summary", "host": ["{{baseUrl}}"], "path": ["analytics", "summary"] }
+      },
+      "event": [
+        { "listen": "test", "script": { "exec": [
+          "pm.test('200 OK', () => pm.response.to.have.status(200));",
+          "const j = pm.response.json();",
+          "pm.expect(j.total_orders).to.be.above(0);",
+          "pm.expect(j.status_counts.PAID).to.be.above(0);"
+        ] } }
+      ]
+    }
+  ]
+}

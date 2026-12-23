@@ -1,0 +1,29 @@
+C:\Users\vyach\OneDrive\������� ����\aRCHIT\microservices-lab2\tests\e2e_scenario.py:192: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+  "timestamp": datetime.utcnow().isoformat() + "Z",
+==============================================================================
+ЛР №9 — END-TO-END СЦЕНАРИЙ
+Базовый URL: http://localhost:8080 | Пользователь: e2e_user_f6d26eb5
+Trace ID: 56f49eda3ee34255b3d4cd52d2bd3985 | Jaeger: http://localhost:16686/trace/56f49eda3ee34255b3d4cd52d2bd3985
+==============================================================================
+[1/7 Регистрация] POST /auth/register -> 201
+       {"message": "Пользователь успешно зарегистрирован", "username": "e2e_user_f6d26eb5", "role": "user"}
+[2/7 Логин (JWT)] POST /auth/login -> 200
+       {"access_token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJlMmVfdXNlcl9mNmQyNmViNSIsInJvbGUiOiJ1c2VyIiwiZXhwIjoxNzk4MDQwNzM4fQ.Kbf1phuoNKn1hqF7fNAIox2Gl3hSMdFPw2oqekLrSns", "token_type": "bearer", "role": "user"}
+[3/7 Просмотр товаров] GET /products -> 200
+       {"instance_id": "catalog-1", "products": []}
+[3a Создание товара (admin)] POST /products -> 201
+       {"id": 1, "name": "E2E Товар", "price": 1499.0, "description": "Товар для сквозного теста", "created_by": "admin_e2e"}
+[4/7 Создание заказа] POST /orders -> 201
+       {"message": "Order created", "orderId": "651c611f-e90e-41db-8970-09dbba1b0623", "status": "CREATED"}
+[5/7 Оплата (PaymentCompleted)] GET /orders/651c611f-e90e-41db-8970-09dbba1b0623 -> 200
+       {"id": "651c611f-e90e-41db-8970-09dbba1b0623", "userId": "e2e_user_f6d26eb5", "createdAt": "2026-12-23T14:45:38.779371", "items": [{"productId": 1, "quantity": 1}], "totalAmount": 1499.0, "status": "CONFIRMED", "paidAt": "2026-12-23T14:45:38.869354"}
+[6/7 Уведомление] GET /notifications -> 200
+       {"eventType": "PaymentCompleted", "orderId": "651c611f-e90e-41db-8970-09dbba1b0623", "transactionId": "0e921ce9-35fb-460f-b3a7-8e5e5632d792", "message": "Оплата заказа 651c611f-e90e-41db-8970-09dbba1b0623 успешна (Транзакция: 0e921ce9-35fb-460f-b3a7-8e5e5632d792)", "receivedAt": "2026-12-23T14:45:38"}
+[7/7 Аналитика] GET /analytics/summary -> 200
+       {"total_orders": 2, "total_paid_amount": 2998.0, "status_counts": {"CREATED": 0, "PAID": 2, "CANCELLED": 0}, "average_order_amount": 1499.0}
+==============================================================================
+E2E СЦЕНАРИЙ УСПЕШНО ВЫПОЛНЕН за 1.46 c
+  Заказ: 651c611f-e90e-41db-8970-09dbba1b0623 | Статус: CONFIRMED
+  Сумма оплаты: 1499.0 | Уведомление: PaymentCompleted
+  Trace ID: 56f49eda3ee34255b3d4cd52d2bd3985
+==============================================================================

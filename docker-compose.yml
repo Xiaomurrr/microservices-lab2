@@ -10,15 +10,23 @@ services:
     ports:
       - "8080:8080"
     environment:
-      - JWT_SECRET=lab7_super_secret_key_2026_change_me
+      - JWT_SECRET=${JWT_SECRET}
       - AUTH_SERVICE_URL=http://auth-service:8001
-      - CATALOG_SERVICE_URL=http://catalog-1:8000
+      - CATALOG_SERVICE_URLS=http://catalog-1:8000,http://catalog-2:8000
       - ORDER_SERVICE_URL=http://order-service:8000
       - JAEGER_ENDPOINT=http://jaeger:4318/v1/traces
+      - RATE_LIMIT_GLOBAL=${RATE_LIMIT_GLOBAL:-1000}
+      - RATE_LIMIT_LOGIN=${RATE_LIMIT_LOGIN:-100}
+      - RATE_LIMIT_WINDOW=${RATE_LIMIT_WINDOW:-900}
     depends_on:
-      - auth-service
-      - catalog-1
-      - order-service
+      auth-service:
+        condition: service_healthy
+      catalog-1:
+        condition: service_healthy
+      catalog-2:
+        condition: service_healthy
+      order-service:
+        condition: service_healthy
     networks:
       - lab-net
 
@@ -28,8 +36,14 @@ services:
     ports:
       - "8001:8001"
     environment:
-      - JWT_SECRET=lab7_super_secret_key_2026_change_me
+      - JWT_SECRET=${JWT_SECRET}
       - JAEGER_ENDPOINT=http://jaeger:4318/v1/traces
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:8001/health')\" || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     networks:
       - lab-net
 
@@ -41,6 +55,12 @@ services:
       - JAEGER_ENDPOINT=http://jaeger:4318/v1/traces
     expose:
       - "8000"
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\" || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     networks:
       - lab-net
 
@@ -52,6 +72,12 @@ services:
       - JAEGER_ENDPOINT=http://jaeger:4318/v1/traces
     expose:
       - "8000"
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\" || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     networks:
       - lab-net
 
@@ -62,6 +88,7 @@ services:
       - "8003:8000"
     environment:
       - INSTANCE_NAME=order-1
+      - DATABASE_URL=postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       - RABBITMQ_HOST=rabbitmq
       - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
       - KAFKA_ENABLED=true
@@ -72,6 +99,13 @@ services:
       - kafka
       - rabbitmq
       - payment-service
+      - postgres
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\" || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     networks:
       - lab-net
 
@@ -86,6 +120,12 @@ services:
       - JAEGER_ENDPOINT=http://jaeger:4318/v1/traces
     depends_on:
       - rabbitmq
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\" || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     networks:
       - lab-net
 
@@ -99,6 +139,12 @@ services:
       - JAEGER_ENDPOINT=http://jaeger:4318/v1/traces
     depends_on:
       - rabbitmq
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\" || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     networks:
       - lab-net
 
@@ -113,6 +159,12 @@ services:
       - JAEGER_ENDPOINT=http://jaeger:4318/v1/traces
     depends_on:
       - kafka
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\" || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     networks:
       - lab-net
 
@@ -122,16 +174,17 @@ services:
     ports:
       - "8006:8000"
     environment:
-      - CATALOG_SERVICE_URL=http://catalog-1:8000
+      - CATALOG_SERVICE_URLS=http://catalog-1:8000,http://catalog-2:8000
       - ORDER_SERVICE_URL=http://order-service:8000
     depends_on:
       - catalog-1
+      - catalog-2
       - order-service
     networks:
       - lab-net
 
   nginx:
-    image: nginx:latest
+    image: nginx:1.25-alpine
     container_name: nginx
     ports:
       - "80:80"
@@ -140,17 +193,44 @@ services:
     depends_on:
       - api-gateway
       - catalog-1
+      - catalog-2
       - order-service
     networks:
       - lab-net
 
   # ===== ИНФРАСТРУКТУРА =====
+  postgres:
+    image: postgres:15-alpine
+    container_name: postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    networks:
+      - lab-net
+
   consul:
-    image: hashicorp/consul:latest
+    image: hashicorp/consul:1.17
     container_name: microservices-lab2-consul-1
     command: "agent -dev -client=0.0.0.0"
     ports:
       - "8500:8500"
+    healthcheck:
+      test: ["CMD", "consul", "members"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     networks:
       - lab-net
 
@@ -160,8 +240,15 @@ services:
     environment:
       - ZOOKEEPER_CLIENT_PORT=2181
       - ZOOKEEPER_TICK_TIME=2000
+      - ZOO_4LW_COMMANDS_WHITELIST=ruok,stat,srvr,mntr
     ports:
       - "2181:2181"
+    healthcheck:
+      test: ["CMD-SHELL", "echo ruok | nc -w 2 localhost 2181 | grep imok || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
     networks:
       - lab-net
 
@@ -182,6 +269,12 @@ services:
       - KAFKA_INTER_BROKER_LISTENER_NAME=INTERNAL
       - KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1
       - KAFKA_AUTO_CREATE_TOPICS_ENABLE=true
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics --bootstrap-server localhost:9092 --list || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
     networks:
       - lab-net
 
@@ -200,14 +293,20 @@ services:
       - lab-net
 
   rabbitmq:
-    image: rabbitmq:3-management
+    image: rabbitmq:3.12-management
     container_name: microservices-lab2-rabbitmq-1
     ports:
       - "5672:5672"
       - "15672:15672"
     environment:
-      - RABBITMQ_DEFAULT_USER=guest
-      - RABBITMQ_DEFAULT_PASS=guest
+      - RABBITMQ_DEFAULT_USER=${RABBITMQ_USER:-guest}
+      - RABBITMQ_DEFAULT_PASS=${RABBITMQ_PASSWORD:-guest}
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
     networks:
       - lab-net
 
@@ -220,6 +319,12 @@ services:
       - "16686:16686"
     environment:
       - COLLECTOR_OTLP_ENABLED=true
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:16686"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     networks:
       - lab-net
 
@@ -229,6 +334,12 @@ services:
     command: -config.file=/etc/loki/local-config.yaml
     ports:
       - "3100:3100"
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:3100/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     networks:
       - lab-net
 
@@ -255,6 +366,12 @@ services:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
       - --web.enable-lifecycle
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:9090/-/healthy"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     networks:
       - lab-net
 
@@ -264,8 +381,8 @@ services:
     ports:
       - "3000:3000"
     environment:
-      - GF_SECURITY_ADMIN_USER=admin
-      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_SECURITY_ADMIN_USER=${GRAFANA_USER:-admin}
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD:-admin}
       - GF_USERS_ALLOW_SIGN_UP=false
     depends_on:
       - prometheus
@@ -273,3 +390,6 @@ services:
       - jaeger
     networks:
       - lab-net
+
+volumes:
+  pgdata:

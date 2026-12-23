@@ -193,7 +193,15 @@ def consume_events():
                         transaction_id = event.get("transactionId", "N/A")
                         span.set_attribute("notification.transaction_id", transaction_id)
                         span.set_attribute("notification.type", "payment_success")
-                        
+
+                        notifications_log.append({
+                            "eventType": event_type,
+                            "orderId": order_id,
+                            "transactionId": transaction_id,
+                            "message": f"Оплата заказа {order_id} успешна (Транзакция: {transaction_id})",
+                            "receivedAt": time.strftime("%Y-%m-%dT%H:%M:%S")
+                        })
+
                         logger.info(
                             "notification_sent",
                             event_type=event_type,
@@ -212,7 +220,15 @@ def consume_events():
                         reason = event.get("reason", "Неизвестная причина")
                         span.set_attribute("notification.cancel_reason", reason)
                         span.set_attribute("notification.type", "order_cancelled")
-                        
+
+                        notifications_log.append({
+                            "eventType": event_type,
+                            "orderId": order_id,
+                            "reason": reason,
+                            "message": f"Заказ {order_id} отменен. Причина: {reason}",
+                            "receivedAt": time.strftime("%Y-%m-%dT%H:%M:%S")
+                        })
+
                         logger.info(
                             "notification_sent",
                             event_type=event_type,
@@ -267,7 +283,43 @@ def consume_events():
 # Запускаем consumer
 threading.Thread(target=consume_events, daemon=True).start()
 
+# Журнал отправленных уведомлений (для проверки E2E сценария)
+notifications_log = []
+
 # HEALTH CHECK
 @app.get("/health")
 def health_check():
-    return {"status": "healthy", "service": "notification-service"}
+    return {"status": "healthy", "service": "notification-service", "notifications": len(notifications_log)}
+
+@app.get("/notifications")
+def get_notifications():
+    return notifications_log
+
+# CONSUL REGISTRATION
+import requests
+import atexit
+
+CONSUL_URL = os.getenv("CONSUL_URL", "http://consul:8500")
+
+def register_to_consul():
+    payload = {
+        "Name": "notification-service",
+        "ID": "notification-service-1",
+        "Address": "notification-service",
+        "Port": 8000,
+        "Check": {"HTTP": "http://notification-service:8000/health", "Interval": "10s", "Timeout": "5s"}
+    }
+    try:
+        requests.put(f"{CONSUL_URL}/v1/agent/service/register", json=payload, timeout=2)
+        logger.info("consul_registered", service_name="notification_service")
+    except Exception as e:
+        logger.error("consul_registration_error", error=str(e), service_name="notification_service")
+
+def deregister_from_consul():
+    try:
+        requests.put(f"{CONSUL_URL}/v1/agent/service/deregister/notification-service-1", timeout=2)
+    except Exception:
+        pass
+
+atexit.register(deregister_from_consul)
+register_to_consul()

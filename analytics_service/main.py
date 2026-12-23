@@ -286,9 +286,19 @@ def consume_kafka_events():
                 KAFKA_EVENTS_ERRORS_TOTAL.inc()
                 continue
 
+        carrier = {}
         try:
-            event = json.loads(msg.value().decode('utf-8'))
-            process_event(event)
+            # Извлекаем trace context из Kafka-заголовков (сквозной трейс Saga)
+            if msg.headers():
+                for k, v in msg.headers():
+                    carrier[k] = v.decode('utf-8') if isinstance(v, bytes) else str(v)
+            ctx = extract(carrier)
+            token = context.attach(ctx)
+            try:
+                event = json.loads(msg.value().decode('utf-8'))
+                process_event(event)
+            finally:
+                context.detach(token)
         except Exception as e:
             logger.error(
                 "kafka_event_processing_error",
@@ -325,7 +335,7 @@ def health_check():
     }
 
 # CONSUL REGISTRATION
-CONSUL_URL = "http://consul:8500"
+CONSUL_URL = os.getenv("CONSUL_URL", "http://consul:8500")
 
 def register_to_consul():
     payload = {
@@ -334,7 +344,7 @@ def register_to_consul():
         "Address": "analytics-service",
         "Port": 8000,
         "Check": {
-            "HTTP": "http://analytics-service:8000/analytics/health",
+            "HTTP": "http://analytics-service:8000/health",
             "Interval": "10s",
             "Timeout": "5s"
         }
