@@ -2,10 +2,10 @@ fastapi==0.104.1
 uvicorn==0.24.0
 pydantic==2.5.2
 PyJWT==2.8.0
-passlib[bcrypt]==1.7.4
+passlib==1.7.4
+bcrypt==4.0.1
 python-dotenv==1.0.0
 
-# Observability (ЛР 8)
 opentelemetry-api==1.21.0
 opentelemetry-sdk==1.21.0
 opentelemetry-exporter-otlp-proto-http==1.21.0

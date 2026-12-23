@@ -11,6 +11,7 @@ from dotenv import load_dotenv
 # Observability imports
 from opentelemetry import trace, context
 from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.propagate import set_global_textmap, extract
@@ -36,7 +37,8 @@ logger = structlog.get_logger("auth_service")
 
 # OpenTelemetry initialization
 JAEGER_ENDPOINT = os.getenv("JAEGER_ENDPOINT", "http://jaeger:4318/v1/traces")
-provider = TracerProvider()
+resource = Resource.create({"service.name": "auth_service"})
+provider = TracerProvider(resource=resource)
 exporter = OTLPSpanExporter(endpoint=JAEGER_ENDPOINT)
 provider.add_span_processor(BatchSpanProcessor(exporter))
 trace.set_tracer_provider(provider)
